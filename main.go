@@ -1,4 +1,4 @@
-// concord-plugin-slack emits workspace audit, MFA enforcement, and retention evidence for Concord.
+// concord-plugin-slack emits real Slack workspace evidence (2FA enforcement, channel inventory, audit log).
 package main
 
 import (
@@ -6,8 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"time"
+
+	"github.com/slack-go/slack"
 
 	plugin "github.com/concord-dev/concord/pkg/plugin"
 	"github.com/concord-dev/concord/pkg/plugin/evidence"
@@ -15,14 +20,15 @@ import (
 
 const (
 	source  = "slack"
-	version = "v0.1.0"
+	version = "v0.2.0"
 
-	typeWorkspaceAudit  = "slack_workspace_audit"
-	typeMFAEnforcement  = "slack_mfa_enforcement"
+	typeWorkspaceAudit   = "slack_workspace_audit"
+	typeMFAEnforcement   = "slack_mfa_enforcement"
 	typeChannelRetention = "slack_channel_retention"
 
-	envToken   = "SLACK_BOT_TOKEN"
-	envFixture = "CONCORD_SLACK_FIXTURE_DIR"
+	envToken    = "SLACK_BOT_TOKEN"
+	envOrgToken = "SLACK_ORG_TOKEN"
+	envFixture  = "CONCORD_SLACK_FIXTURE_DIR"
 )
 
 type slackCollector struct{}
@@ -30,43 +36,225 @@ type slackCollector struct{}
 func (slackCollector) Source() string  { return source }
 func (slackCollector) Version() string { return version }
 
-func (slackCollector) Probe(_ context.Context) error {
+func (slackCollector) Probe(ctx context.Context) error {
 	if os.Getenv(envFixture) != "" {
 		return nil
 	}
-	if os.Getenv(envToken) == "" {
+	tok := os.Getenv(envToken)
+	if tok == "" {
 		return fmt.Errorf("set %s for live mode, or %s for offline mode", envToken, envFixture)
+	}
+	api := newAPI(tok)
+	if _, err := api.AuthTestContext(ctx); err != nil {
+		return fmt.Errorf("auth.test: %w", err)
 	}
 	return nil
 }
 
 func (slackCollector) Handlers() []plugin.TypeHandler {
 	return []plugin.TypeHandler{
-		{Type: typeWorkspaceAudit, Description: "Recent workspace audit events", Handle: handleWorkspaceAudit},
-		{Type: typeMFAEnforcement, Description: "Two-factor enforcement state for every member", Handle: handleMFAEnforcement},
-		{Type: typeChannelRetention, Description: "Message retention setting per channel", Handle: handleChannelRetention},
+		{Type: typeWorkspaceAudit, Description: "Enterprise audit log entries (requires SLACK_ORG_TOKEN)", Handle: handleWorkspaceAudit},
+		{Type: typeMFAEnforcement, Description: "Two-factor enforcement state for every active human member", Handle: handleMFAEnforcement},
+		{Type: typeChannelRetention, Description: "Channel inventory + retention metadata", Handle: handleChannelRetention},
 	}
 }
 
-func handleWorkspaceAudit(_ context.Context, ref plugin.EvidenceRef) (any, error) {
+func handleMFAEnforcement(ctx context.Context, ref plugin.EvidenceRef) (any, error) {
 	if items, ok := loadFixture(ref); ok {
-		return wrap(items, "events")
+		return wrap(items, "members"), nil
 	}
-	return nil, errors.New("slack: live API client lands in v0.2.0; supply params.fixture or " + envFixture)
+	api, err := liveClient(envToken)
+	if err != nil {
+		return nil, err
+	}
+	users, err := api.GetUsersContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("slack: users.list: %w", err)
+	}
+	out := make([]item, 0, len(users))
+	for _, u := range users {
+		if u.Deleted || u.IsBot || u.IsAppUser || u.ID == "USLACKBOT" {
+			continue
+		}
+		compliant := u.Has2FA
+		reason := ""
+		if !compliant {
+			reason = "two-factor authentication disabled"
+		}
+		out = append(out, item{
+			Name:      labelFor(u),
+			Compliant: compliant,
+			Reason:    reason,
+			Detail: map[string]any{
+				"user_id":         u.ID,
+				"is_admin":        u.IsAdmin,
+				"is_owner":        u.IsOwner,
+				"two_factor_type": u.TwoFactorType,
+			},
+		})
+	}
+	return wrap(out, "members"), nil
 }
 
-func handleMFAEnforcement(_ context.Context, ref plugin.EvidenceRef) (any, error) {
+func handleChannelRetention(ctx context.Context, ref plugin.EvidenceRef) (any, error) {
 	if items, ok := loadFixture(ref); ok {
-		return wrap(items, "members")
+		return wrap(items, "channels"), nil
 	}
-	return nil, errors.New("slack: live API client lands in v0.2.0; supply params.fixture or " + envFixture)
+	api, err := liveClient(envToken)
+	if err != nil {
+		return nil, err
+	}
+	maxMembers := evidence.Int(ref.Params, "max_members_for_private", 0)
+
+	var out []item
+	cursor := ""
+	for {
+		channels, next, err := api.GetConversationsContext(ctx, &slack.GetConversationsParameters{
+			Cursor:          cursor,
+			Limit:           200,
+			Types:           []string{"public_channel", "private_channel"},
+			ExcludeArchived: true,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("slack: conversations.list: %w", err)
+		}
+		for _, c := range channels {
+			compliant, reason := classifyChannel(c, maxMembers)
+			out = append(out, item{
+				Name:      "#" + c.Name,
+				Compliant: compliant,
+				Reason:    reason,
+				Detail: map[string]any{
+					"channel_id":  c.ID,
+					"is_private":  c.IsPrivate,
+					"num_members": c.NumMembers,
+					"created":     time.Unix(int64(c.Created), 0).UTC().Format(time.RFC3339),
+				},
+			})
+		}
+		if next == "" {
+			break
+		}
+		cursor = next
+		if len(out) > 5000 {
+			break
+		}
+	}
+	return wrap(out, "channels"), nil
 }
 
-func handleChannelRetention(_ context.Context, ref plugin.EvidenceRef) (any, error) {
+func handleWorkspaceAudit(ctx context.Context, ref plugin.EvidenceRef) (any, error) {
 	if items, ok := loadFixture(ref); ok {
-		return wrap(items, "channels")
+		return wrap(items, "events"), nil
 	}
-	return nil, errors.New("slack: live API client lands in v0.2.0; supply params.fixture or " + envFixture)
+	tok := os.Getenv(envOrgToken)
+	if tok == "" {
+		tok = os.Getenv(envToken)
+	}
+	if tok == "" {
+		return nil, errors.New("slack: audit log requires SLACK_ORG_TOKEN (Enterprise Grid auditlogs:read)")
+	}
+	hours := evidence.Int(ref.Params, "lookback_hours", 24)
+	oldest := time.Now().Add(-time.Duration(hours) * time.Hour).Unix()
+
+	q := url.Values{}
+	q.Set("limit", "200")
+	q.Set("oldest", fmt.Sprintf("%d", oldest))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		"https://api.slack.com/audit/v1/logs?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("slack: audit logs: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("slack: audit logs returned %d", resp.StatusCode)
+	}
+	var body struct {
+		Entries []struct {
+			ID         string `json:"id"`
+			DateCreate int64  `json:"date_create"`
+			Action     string `json:"action"`
+			Actor      struct {
+				Type string `json:"type"`
+				User struct {
+					Email string `json:"email"`
+					ID    string `json:"id"`
+				} `json:"user"`
+			} `json:"actor"`
+			Entity struct {
+				Type string `json:"type"`
+			} `json:"entity"`
+		} `json:"entries"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil, fmt.Errorf("slack: parse audit logs: %w", err)
+	}
+	out := make([]item, 0, len(body.Entries))
+	for _, e := range body.Entries {
+		compliant, reason := classifyAuditAction(e.Action)
+		out = append(out, item{
+			Name:      e.Action,
+			Compliant: compliant,
+			Reason:    reason,
+			Detail: map[string]any{
+				"id":          e.ID,
+				"date_create": time.Unix(e.DateCreate, 0).UTC().Format(time.RFC3339),
+				"actor_email": e.Actor.User.Email,
+				"actor_id":    e.Actor.User.ID,
+				"entity_type": e.Entity.Type,
+			},
+		})
+	}
+	return wrap(out, "events"), nil
+}
+
+func classifyAuditAction(action string) (bool, string) {
+	switch {
+	case strings.HasPrefix(action, "user_login_failed"),
+		strings.HasPrefix(action, "user_admin_added"),
+		strings.HasPrefix(action, "app_added"),
+		strings.HasPrefix(action, "guest_invited"),
+		strings.HasPrefix(action, "tokens_revoked"),
+		strings.HasPrefix(action, "owner_transferred"):
+		return false, "high-risk admin / external action — review required"
+	}
+	return true, ""
+}
+
+func classifyChannel(c slack.Channel, maxMembers int) (bool, string) {
+	if maxMembers > 0 && c.IsPrivate && c.NumMembers > maxMembers {
+		return false, fmt.Sprintf("private channel exceeds member cap of %d", maxMembers)
+	}
+	return true, ""
+}
+
+func labelFor(u slack.User) string {
+	if u.Profile.Email != "" {
+		return u.Profile.Email
+	}
+	if u.Name != "" {
+		return "@" + u.Name
+	}
+	return u.ID
+}
+
+func newAPI(tok string) *slack.Client {
+	return slack.New(tok, slack.OptionHTTPClient(&http.Client{Timeout: 15 * time.Second}))
+}
+
+func liveClient(envName string) (*slack.Client, error) {
+	tok := os.Getenv(envName)
+	if tok == "" {
+		return nil, fmt.Errorf("slack: %s is empty", envName)
+	}
+	return newAPI(tok), nil
 }
 
 type item struct {
@@ -76,14 +264,14 @@ type item struct {
 	Detail    map[string]any `json:"detail,omitempty"`
 }
 
-func wrap(items []item, key string) (any, error) {
+func wrap(items []item, key string) map[string]any {
 	if items == nil {
 		items = []item{}
 	}
 	return map[string]any{
 		"fetched_at": time.Now().UTC().Format(time.RFC3339),
 		key:          items,
-	}, nil
+	}
 }
 
 func loadFixture(ref plugin.EvidenceRef) ([]item, bool) {
@@ -109,7 +297,7 @@ func loadFixture(ref plugin.EvidenceRef) ([]item, bool) {
 func main() {
 	plugin.ServeSimple(slackCollector{},
 		plugin.WithDocs("https://github.com/concord-dev/concord-plugin-slack"),
-		plugin.WithOptionalEnv(envToken, envFixture),
-		plugin.WithPermissions(plugin.Permissions{Network: []string{"slack.com"}}),
+		plugin.WithOptionalEnv(envToken, envOrgToken, envFixture),
+		plugin.WithPermissions(plugin.Permissions{Network: []string{"slack.com", "api.slack.com"}}),
 	)
 }
