@@ -1,0 +1,4 @@
+[
+  {"name":"#general","compliant":true,"detail":{"retention_days":365}},
+  {"name":"#confidential","compliant":false,"reason":"retention > policy max","detail":{"retention_days":2555}}
+]

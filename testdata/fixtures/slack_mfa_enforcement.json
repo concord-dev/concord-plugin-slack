@@ -1,0 +1,4 @@
+[
+  {"name":"alice@acme.com","compliant":true,"detail":{"two_factor_type":"totp"}},
+  {"name":"contractor@external.com","compliant":false,"reason":"2fa not enabled"}
+]
