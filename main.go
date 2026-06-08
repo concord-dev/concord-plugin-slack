@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -17,6 +18,8 @@ import (
 	plugin "github.com/concord-dev/concord/pkg/plugin"
 	"github.com/concord-dev/concord/pkg/plugin/evidence"
 )
+
+const maxItems = 5000
 
 const (
 	source  = "slack"
@@ -46,7 +49,7 @@ func (slackCollector) Probe(ctx context.Context) error {
 	}
 	api := newAPI(tok)
 	if _, err := api.AuthTestContext(ctx); err != nil {
-		return fmt.Errorf("auth.test: %w", err)
+		return fmt.Errorf("calling slack auth.test: %w", err)
 	}
 	return nil
 }
@@ -60,7 +63,11 @@ func (slackCollector) Handlers() []plugin.TypeHandler {
 }
 
 func handleMFAEnforcement(ctx context.Context, ref plugin.EvidenceRef) (any, error) {
-	if items, ok := loadFixture(ref); ok {
+	items, ferr := loadFixture(ref)
+	if ferr != nil {
+		return nil, ferr
+	}
+	if items != nil {
 		return wrap(items, "members"), nil
 	}
 	api, err := liveClient(envToken)
@@ -69,7 +76,7 @@ func handleMFAEnforcement(ctx context.Context, ref plugin.EvidenceRef) (any, err
 	}
 	users, err := api.GetUsersContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("slack: users.list: %w", err)
+		return nil, fmt.Errorf("listing slack users: %w", err)
 	}
 	out := make([]item, 0, len(users))
 	for _, u := range users {
@@ -97,7 +104,11 @@ func handleMFAEnforcement(ctx context.Context, ref plugin.EvidenceRef) (any, err
 }
 
 func handleChannelRetention(ctx context.Context, ref plugin.EvidenceRef) (any, error) {
-	if items, ok := loadFixture(ref); ok {
+	items, ferr := loadFixture(ref)
+	if ferr != nil {
+		return nil, ferr
+	}
+	if items != nil {
 		return wrap(items, "channels"), nil
 	}
 	api, err := liveClient(envToken)
@@ -116,7 +127,7 @@ func handleChannelRetention(ctx context.Context, ref plugin.EvidenceRef) (any, e
 			ExcludeArchived: true,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("slack: conversations.list: %w", err)
+			return nil, fmt.Errorf("listing slack conversations: %w", err)
 		}
 		for _, c := range channels {
 			compliant, reason := classifyChannel(c, maxMembers)
@@ -136,7 +147,7 @@ func handleChannelRetention(ctx context.Context, ref plugin.EvidenceRef) (any, e
 			break
 		}
 		cursor = next
-		if len(out) > 5000 {
+		if len(out) >= maxItems {
 			break
 		}
 	}
@@ -144,7 +155,11 @@ func handleChannelRetention(ctx context.Context, ref plugin.EvidenceRef) (any, e
 }
 
 func handleWorkspaceAudit(ctx context.Context, ref plugin.EvidenceRef) (any, error) {
-	if items, ok := loadFixture(ref); ok {
+	items, ferr := loadFixture(ref)
+	if ferr != nil {
+		return nil, ferr
+	}
+	if items != nil {
 		return wrap(items, "events"), nil
 	}
 	tok := os.Getenv(envOrgToken)
@@ -152,7 +167,7 @@ func handleWorkspaceAudit(ctx context.Context, ref plugin.EvidenceRef) (any, err
 		tok = os.Getenv(envToken)
 	}
 	if tok == "" {
-		return nil, errors.New("slack: audit log requires SLACK_ORG_TOKEN (Enterprise Grid auditlogs:read)")
+		return nil, errors.New("audit log requires SLACK_ORG_TOKEN (Enterprise Grid auditlogs:read)")
 	}
 	hours := evidence.Int(ref.Params, "lookback_hours", 24)
 	oldest := time.Now().Add(-time.Duration(hours) * time.Hour).Unix()
@@ -164,17 +179,17 @@ func handleWorkspaceAudit(ctx context.Context, ref plugin.EvidenceRef) (any, err
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		"https://api.slack.com/audit/v1/logs?"+q.Encode(), nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("building slack audit request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("slack: audit logs: %w", err)
+		return nil, fmt.Errorf("fetching slack audit logs: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("slack: audit logs returned %d", resp.StatusCode)
+		return nil, fmt.Errorf("slack audit logs returned %d", resp.StatusCode)
 	}
 	var body struct {
 		Entries []struct {
@@ -194,7 +209,7 @@ func handleWorkspaceAudit(ctx context.Context, ref plugin.EvidenceRef) (any, err
 		} `json:"entries"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return nil, fmt.Errorf("slack: parse audit logs: %w", err)
+		return nil, fmt.Errorf("decoding slack audit logs: %w", err)
 	}
 	out := make([]item, 0, len(body.Entries))
 	for _, e := range body.Entries {
@@ -252,7 +267,7 @@ func newAPI(tok string) *slack.Client {
 func liveClient(envName string) (*slack.Client, error) {
 	tok := os.Getenv(envName)
 	if tok == "" {
-		return nil, fmt.Errorf("slack: %s is empty", envName)
+		return nil, fmt.Errorf("%s is empty", envName)
 	}
 	return newAPI(tok), nil
 }
@@ -274,24 +289,27 @@ func wrap(items []item, key string) map[string]any {
 	}
 }
 
-func loadFixture(ref plugin.EvidenceRef) ([]item, bool) {
+func loadFixture(ref plugin.EvidenceRef) ([]item, error) {
 	path := evidence.String(ref.Params, "fixture")
 	if path == "" {
 		root := os.Getenv(envFixture)
 		if root == "" {
-			return nil, false
+			return nil, nil
 		}
-		path = root + "/" + ref.Type + ".json"
+		path = filepath.Join(root, ref.Type+".json")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading fixture %s: %w", path, err)
 	}
 	var items []item
 	if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, false
+		return nil, fmt.Errorf("parsing fixture %s: %w", path, err)
 	}
-	return items, true
+	return items, nil
 }
 
 func main() {
