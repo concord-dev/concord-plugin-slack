@@ -1,4 +1,4 @@
-package main
+package slack
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 )
 
 func TestCapabilities_AdvertisesEveryHandler(t *testing.T) {
-	caps := plugin.NewSimpleAdapter(slackCollector{}).Capabilities()
+	caps := plugin.NewSimpleAdapter(Collector{}).Capabilities()
 	assert.Equal(t, "slack", caps.Source)
 	for _, want := range []string{typeWorkspaceAudit, typeMFAEnforcement, typeChannelRetention} {
 		assert.Contains(t, caps.SupportedTypes, want)
@@ -28,7 +28,7 @@ func TestFixtureMode_BuildsEnvelope(t *testing.T) {
 	]`), 0o644))
 	t.Setenv(envFixture, dir)
 
-	out, err := (slackCollector{}).Handlers()[1].Handle(context.Background(), plugin.EvidenceRef{Type: typeMFAEnforcement})
+	out, err := (Collector{}).Handlers()[1].Handle(context.Background(), plugin.EvidenceRef{Type: typeMFAEnforcement})
 	require.NoError(t, err)
 	m := out.(map[string]any)
 	members := m["members"].([]item)
@@ -38,7 +38,7 @@ func TestFixtureMode_BuildsEnvelope(t *testing.T) {
 
 func TestProbe_PassesWithFixtureDir(t *testing.T) {
 	t.Setenv(envFixture, t.TempDir())
-	require.NoError(t, (slackCollector{}).Probe(context.Background()))
+	require.NoError(t, (Collector{}).Probe(context.Background()))
 }
 
 func TestClassifyAuditAction_FlagsHighRisk(t *testing.T) {
@@ -54,6 +54,6 @@ func TestLoadFixture_FailsOnMalformedJSON(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "slack_mfa_enforcement.json"), []byte("{not json"), 0o644))
 	t.Setenv(envFixture, dir)
-	_, err := (slackCollector{}).Handlers()[1].Handle(context.Background(), plugin.EvidenceRef{Type: typeMFAEnforcement})
+	_, err := (Collector{}).Handlers()[1].Handle(context.Background(), plugin.EvidenceRef{Type: typeMFAEnforcement})
 	require.Error(t, err)
 }

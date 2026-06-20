@@ -1,5 +1,5 @@
-// concord-plugin-slack emits real Slack workspace evidence (2FA enforcement, channel inventory, audit log).
-package main
+// Package slack emits real Slack workspace evidence (2FA enforcement, channel inventory, audit log).
+package slack
 
 import (
 	"context"
@@ -34,12 +34,17 @@ const (
 	envFixture  = "CONCORD_SLACK_FIXTURE_DIR"
 )
 
-type slackCollector struct{}
+// Collector emits Slack workspace evidence (2FA enforcement, channel
+// inventory, audit log) for protocol v1.
+type Collector struct{}
 
-func (slackCollector) Source() string  { return source }
-func (slackCollector) Version() string { return version }
+// New returns a Slack collector.
+func New() Collector { return Collector{} }
 
-func (slackCollector) Probe(ctx context.Context) error {
+func (Collector) Source() string  { return source }
+func (Collector) Version() string { return version }
+
+func (Collector) Probe(ctx context.Context) error {
 	if os.Getenv(envFixture) != "" {
 		return nil
 	}
@@ -54,7 +59,7 @@ func (slackCollector) Probe(ctx context.Context) error {
 	return nil
 }
 
-func (slackCollector) Handlers() []plugin.TypeHandler {
+func (Collector) Handlers() []plugin.TypeHandler {
 	return []plugin.TypeHandler{
 		{Type: typeWorkspaceAudit, Description: "Enterprise audit log entries (requires SLACK_ORG_TOKEN)", Handle: handleWorkspaceAudit},
 		{Type: typeMFAEnforcement, Description: "Two-factor enforcement state for every active human member", Handle: handleMFAEnforcement},
@@ -312,10 +317,11 @@ func loadFixture(ref plugin.EvidenceRef) ([]item, error) {
 	return items, nil
 }
 
-func main() {
-	plugin.ServeSimple(slackCollector{},
+// ServeOptions returns the SDK options used when serving this collector.
+func ServeOptions() []plugin.SimpleOption {
+	return []plugin.SimpleOption{
 		plugin.WithDocs("https://github.com/concord-dev/concord-plugin-slack"),
 		plugin.WithOptionalEnv(envToken, envOrgToken, envFixture),
 		plugin.WithPermissions(plugin.Permissions{Network: []string{"slack.com", "api.slack.com"}}),
-	)
+	}
 }
