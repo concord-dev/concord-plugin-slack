@@ -15,8 +15,8 @@ import (
 
 	"github.com/slack-go/slack"
 
-	plugin "github.com/concord-dev/concord/pkg/plugin"
-	"github.com/concord-dev/concord/pkg/plugin/evidence"
+	plugin "github.com/concord-dev/concord-plugin-sdk/plugin"
+	"github.com/concord-dev/concord-plugin-sdk/plugin/evidence"
 )
 
 const maxItems = 5000
